@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BuyOrWait Ready CORS Fix v2</title>
+  <style>
+    body{margin:0;font-family:Arial,sans-serif;background:#0f172a;color:#f8fafc;padding:32px 16px}
+    .container{max-width:840px;margin:0 auto}
+    h1{text-align:center;margin:0 0 8px}
+    .subtitle{text-align:center;color:#94a3b8;margin:0 0 24px}
+    .searchBox,.card{background:#1e293b;border:1px solid #334155;border-radius:18px;padding:18px}
+    .searchRow{display:flex;gap:12px;flex-wrap:wrap}
+    input,textarea{background:#0b1220;color:#f8fafc;border:1px solid #334155;border-radius:12px}
+    input{flex:1 1 420px;min-width:260px;padding:14px 16px}
+    textarea{width:100%;min-height:90px;padding:12px 14px;resize:vertical;margin-top:12px}
+    button{padding:14px 16px;border:none;border-radius:12px;background:#22c55e;color:#04130a;font-weight:700;cursor:pointer}
+    .status,.result{margin-top:18px}
+    .error{background:#3b0d0d;color:#fecaca;border:1px solid #7f1d1d;padding:14px 16px;border-radius:12px}
+    .soft{color:#94a3b8}
+    .topline{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center}
+    .storeBadge{background:#0b1220;border:1px solid #334155;border-radius:999px;padding:8px 12px;color:#cbd5e1;font-size:13px}
+    .verdict{font-size:32px;font-weight:800;margin:16px 0 6px}
+    .buy{color:#22c55e} .wait{color:#ef4444} .watch{color:#f59e0b}
+    .reason{color:#94a3b8}
+    .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:16px}
+    .stat{background:#111827;border:1px solid #334155;border-radius:14px;padding:14px}
+    .label{font-size:12px;text-transform:uppercase;color:#94a3b8;margin-bottom:6px}
+    .value{font-size:22px;font-weight:700}
+    .meta{margin-top:16px;padding-top:16px;border-top:1px solid #334155;color:#94a3b8;font-size:14px}
+    .actions,.feedback-buttons,.feedback-row{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+    .ghost,.feedback-btn,.save-btn{background:#0b1220;color:#f8fafc;border:1px solid #334155;border-radius:12px;padding:10px 14px;text-decoration:none}
+    .save-btn{background:#38bdf8;color:#082f49;border:none;font-weight:700}
+    .feedback{margin-top:18px;padding:16px;background:#0b1220;border:1px solid #334155;border-radius:14px}
+    .saved{margin-top:10px;color:#86efac} .warn{margin-top:10px;color:#fcd34d}
+    .active-yes{background:#14532d !important;color:#dcfce7 !important;border-color:#22c55e !important}
+    .active-no{background:#7f1d1d !important;color:#fee2e2 !important;border-color:#ef4444 !important}
+    @media (max-width:640px){ .stats{grid-template-columns:1fr} }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>🎮 BuyOrWait</h1>
+    <p class="subtitle">Check whether a game looks like a good buy now or if it is worth waiting for a better deal.</p>
+
+    <div class="searchBox">
+      <div class="searchRow">
+        <input id="gameInput" placeholder="Try: Cyberpunk 2077, Elden Ring, Hades" />
+        <button id="checkBtn" onclick="analyzeGame()">Check price</button>
+      </div>
+      <div class="soft" style="margin-top:10px">Live deal data. The result shows the store behind the best current price.</div>
+    </div>
+
+    <div id="status" class="status"></div>
+    <div id="result" class="result"></div>
+  </div>
+
+  <script>
+    const FEEDBACK_ENDPOINT = "https://script.google.com/macros/s/AKfycby4Somi40iboEnWqF4ErUMtJA1LUg1pzHEvuSmih82YPaN7tBZJqPiQjojtHcRt0mw/exec";
+    const STORES = {"1":"Steam","2":"GamersGate","3":"GreenManGaming","4":"Amazon","5":"GameStop","6":"Direct2Drive","7":"GOG","8":"Origin","9":"Get Games","10":"Shiny Loot","11":"Humble Store","13":"Uplay","15":"Fanatical","21":"WinGameStore","23":"GameBillet","24":"Voidu","25":"Epic Games Store","27":"Gamesplanet","29":"2Game","30":"IndieGala","31":"Blizzard Shop","33":"DLGamer","35":"DreamGame"};
+    const statusEl = document.getElementById("status");
+    const resultEl = document.getElementById("result");
+    const inputEl = document.getElementById("gameInput");
+    const buttonEl = document.getElementById("checkBtn");
+    let currentFeedbackState = {game:"",verdict:"",helpful:null,note:"",store:"",currentPrice:null,historicalLow:null,retailPrice:null,savingsPercent:null};
+
+    function euro(v){ const n = Number(v); return Number.isFinite(n) ? `€${n.toFixed(2)}` : "—"; }
+    function storeName(storeID){ return STORES[String(storeID)] || `Store ${storeID}`; }
+    function setStatus(message, kind="soft"){ if (!message){ statusEl.innerHTML = ""; return; } statusEl.innerHTML = kind === "error" ? `<div class="error">${message}</div>` : `<div class="soft">${message}</div>`; }
+    function pickBestMatch(results, query){
+      const q = query.toLowerCase().trim();
+      const exact = results.find(r => (r.external || "").toLowerCase() === q);
+      if (exact) return exact;
+      const starts = results.find(r => (r.external || "").toLowerCase().startsWith(q));
+      if (starts) return starts;
+      return results[0];
+    }
+    function getVerdict(current, historicalLow, savingsPercent, retailPrice){
+      const gap = current - historicalLow;
+      const relativeGap = historicalLow > 0 ? gap / historicalLow : 999;
+      if (gap <= 2 || (savingsPercent >= 60 && gap <= 5)) return {label:"BUY NOW",cls:"buy",reason:"The current deal is very close to the lowest tracked price, so waiting may not save much more."};
+      if (relativeGap <= 0.15 || gap <= 8) return {label:"WATCH",cls:"watch",reason:"This is a decent price, but the game has gone lower before. Worth buying only if you want to play soon."};
+      if (retailPrice > 0 && current >= retailPrice * 0.8) return {label:"WAIT",cls:"wait",reason:"The price is still fairly high compared with both retail and historical discounts. Better to wait."};
+      return {label:"WAIT",cls:"wait",reason:"This game has historically dropped lower, so this probably is not the best timing yet."};
+    }
+    function setHelpful(value){
+      currentFeedbackState.helpful = value;
+      const yesBtn = document.getElementById("feedbackYes");
+      const noBtn = document.getElementById("feedbackNo");
+      if (!yesBtn || !noBtn) return;
+      yesBtn.className = "feedback-btn" + (value === true ? " active-yes" : "");
+      noBtn.className = "feedback-btn" + (value === false ? " active-no" : "");
+    }
+
+    async function sendFeedback(){
+      const noteEl = document.getElementById("feedbackNote");
+      const savedEl = document.getElementById("feedbackSaved");
+      const warnEl = document.getElementById("feedbackWarn");
+      const sendBtn = document.getElementById("sendFeedbackBtn");
+      currentFeedbackState.note = noteEl ? noteEl.value.trim() : "";
+      const payload = {...currentFeedbackState,pageUrl: window.location.href,userAgent: navigator.userAgent,timestamp: new Date().toISOString()};
+      if (savedEl) savedEl.textContent = "";
+      if (warnEl) warnEl.textContent = "";
+      if (currentFeedbackState.helpful === null){ if (warnEl) warnEl.textContent = "Please click Yes or No first."; return; }
+      sendBtn.disabled = true;
+      try {
+        await fetch(FEEDBACK_ENDPOINT, {
+          method: "POST",
+          mode: "no-cors",
+          body: JSON.stringify(payload)
+        });
+        if (savedEl) savedEl.textContent = "Feedback sent.";
+      } catch(err) {
+        if (warnEl) warnEl.textContent = "Sending failed. This is usually a browser/CORS issue.";
+      } finally {
+        sendBtn.disabled = false;
+      }
+    }
+
+    async function analyzeGame(){
+      const query = inputEl.value.trim();
+      resultEl.innerHTML = "";
+      if (!query){ setStatus("Write a game name first.","error"); return; }
+      buttonEl.disabled = true;
+      setStatus("Searching live deals...");
+      try {
+        const searchRes = await fetch(`https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(query)}&limit=10`);
+        if (!searchRes.ok) throw new Error("Search failed.");
+        const searchData = await searchRes.json();
+        if (!Array.isArray(searchData) || searchData.length === 0) throw new Error("No matching game found in the live deal database.");
+        const chosen = pickBestMatch(searchData, query);
+        setStatus(`Found "${chosen.external}". Loading pricing details...`);
+        const detailRes = await fetch(`https://www.cheapshark.com/api/1.0/games?id=${encodeURIComponent(chosen.gameID)}`);
+        if (!detailRes.ok) throw new Error("Could not load pricing details.");
+        const detail = await detailRes.json();
+        const deals = Array.isArray(detail.deals) ? detail.deals : [];
+        if (!deals.length) throw new Error("No live deals available for this game right now.");
+        deals.sort((a,b) => Number(a.price) - Number(b.price));
+        const best = deals[0];
+        const currentPrice = Number(best.price);
+        const retailPrice = Number(best.retailPrice);
+        const historicalLow = Number(detail?.cheapestPriceEver?.price);
+        const savingsPercent = retailPrice > 0 ? ((retailPrice - currentPrice) / retailPrice) * 100 : Number(best.savings || 0);
+        const verdict = getVerdict(currentPrice, historicalLow, savingsPercent, retailPrice);
+        const currentStore = storeName(best.storeID);
+        const dealUrl = best.dealID ? `https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(best.dealID)}` : null;
+        currentFeedbackState = {game: chosen.external,verdict: verdict.label,helpful: null,note: "",store: currentStore,currentPrice,historicalLow,retailPrice,savingsPercent: Number.isFinite(savingsPercent) ? Number(savingsPercent.toFixed(2)) : null};
+        setStatus("");
+        resultEl.innerHTML = `
+          <div class="card">
+            <div class="topline">
+              <h2>${chosen.external}</h2>
+              <div class="storeBadge">Best current deal: ${currentStore}</div>
+            </div>
+            <div class="verdict ${verdict.cls}">${verdict.label}</div>
+            <p class="reason">${verdict.reason}</p>
+            <div class="stats">
+              <div class="stat"><div class="label">Current best price</div><div class="value">${euro(currentPrice)}</div></div>
+              <div class="stat"><div class="label">Historical low</div><div class="value">${euro(historicalLow)}</div></div>
+              <div class="stat"><div class="label">Retail / list price</div><div class="value">${euro(retailPrice)}</div></div>
+              <div class="stat"><div class="label">Current discount</div><div class="value">${Number.isFinite(savingsPercent) ? savingsPercent.toFixed(0) + "%" : "—"}</div></div>
+            </div>
+            <div class="meta">Current price source: <strong>${currentStore}</strong><br>Result logic: compares current deal, retail price and historical low.</div>
+            <div class="actions">${dealUrl ? `<a class="ghost" href="${dealUrl}" target="_blank" rel="noopener noreferrer">Open deal</a>` : ""}</div>
+            <div class="feedback">
+              <div><strong>Did this result feel useful?</strong></div>
+              <div class="feedback-buttons">
+                <button id="feedbackYes" class="feedback-btn" onclick="setHelpful(true)">Yes</button>
+                <button id="feedbackNo" class="feedback-btn" onclick="setHelpful(false)">No</button>
+              </div>
+              <textarea id="feedbackNote" placeholder="Optional: what felt right or wrong?"></textarea>
+              <div class="feedback-row">
+                <button id="sendFeedbackBtn" class="save-btn" onclick="sendFeedback()">Send feedback</button>
+              </div>
+              <div id="feedbackSaved" class="saved"></div>
+              <div id="feedbackWarn" class="warn"></div>
+            </div>
+          </div>`;
+      } catch(err) {
+        setStatus(err.message || "Something went wrong.","error");
+      } finally {
+        buttonEl.disabled = false;
+      }
+    }
+    inputEl.addEventListener("keydown", function(e){ if (e.key === "Enter") analyzeGame(); });
+  </script>
+</body>
+</html>
